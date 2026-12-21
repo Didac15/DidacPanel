@@ -1,0 +1,17 @@
+[package]
+name = "platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rtrb.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wasapi.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+global-hotkey.workspace = true

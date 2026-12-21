@@ -1,0 +1,19 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+Cargo.lock.bak
+
+# Temporary / test audio outputs
+*.wav
+*.pcm
+*.raw
+!tests/fixtures/**/*.wav
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*.log

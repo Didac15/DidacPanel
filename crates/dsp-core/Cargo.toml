@@ -1,0 +1,16 @@
+[package]
+name = "dsp-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aec3.workspace = true
+nnnoiseless.workspace = true
+rubato.workspace = true
+audioadapter-buffers.workspace = true
+rtrb.workspace = true
+hound.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
