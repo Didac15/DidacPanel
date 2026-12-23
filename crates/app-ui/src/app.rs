@@ -9,13 +9,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use dsp_core::{
-    AB_TEST_DURATION_SECS, AecIntensity, DspParams, MeterSnapshot, REPLAY_DURATION_SECS,
-    ReplaySnapshot, ReplayTrackMode as DspReplayTrackMode, ReplayWavFormat,
+    AB_TEST_DURATION_SECS, AecIntensity, DspParams, INTERNAL_SAMPLE_RATE, MeterSnapshot,
+    REPLAY_DURATION_SECS, ReplaySnapshot, ReplayTrackMode as DspReplayTrackMode, ReplayWavFormat,
 };
 use egui::{Color32, CornerRadius, Frame, RichText, ScrollArea, Stroke, Ui, Vec2, ViewportCommand};
 use library::{
     AppConfig, ClipFilter, ClipUpdate, ImportMode, ImportOptions, LocalLibraryProvider,
-    ReplayTrackMode as ConfigReplayTrackMode, SoundClip, SoundProvider,
+    ReplayTrackMode as ConfigReplayTrackMode, SoundClip, SoundProvider, analyze_loudness,
     is_supported_audio_extension,
 };
 use platform::{
@@ -105,6 +105,10 @@ pub struct DidacPanelApp {
     replay_drag_target: TrimDragTarget,
     replay_clip_name: String,
     replay_clip_category: String,
+    replay_normalize: bool,
+
+    // 5-second A/B test playback normalization toggle (shared gain from raw_samples)
+    ab_normalize_playback: bool,
 
     // Global hotkey draft inputs on Audio & AEC tab
     stop_all_hk_draft: String,
@@ -194,6 +198,8 @@ impl DidacPanelApp {
             replay_drag_target: TrimDragTarget::None,
             replay_clip_name: "Instant Replay".to_string(),
             replay_clip_category: "Replay".to_string(),
+            replay_normalize: true,
+            ab_normalize_playback: true,
             stop_all_hk_draft,
             replay_hk_draft,
             mute_hk_draft,
@@ -292,18 +298,8 @@ impl DidacPanelApp {
         };
         match self.library.load_audio(clip.id) {
             Ok(decoded) => {
-                if send_to_mic {
-                    self.audio.play_clip(&clip, decoded, true, send_to_monitor);
-                } else {
-                    // Local-only preview: apply clip's own effective gain
-                    let gain = clip.effective_gain();
-                    let samples: Vec<f32> = decoded
-                        .samples
-                        .iter()
-                        .map(|&s| (s * gain).clamp(-1.0, 1.0))
-                        .collect();
-                    self.audio.preview_samples(samples);
-                }
+                self.audio
+                    .play_clip(&clip, decoded, send_to_mic, send_to_monitor);
             }
             Err(err) => {
                 self.set_toast(format!("Failed to load '{}': {err}", clip.name), true);
@@ -383,7 +379,7 @@ impl DidacPanelApp {
             category: self.replay_clip_category.trim().to_string(),
             tags: vec!["replay".to_string()],
             volume: 1.0,
-            normalize: true,
+            normalize: self.replay_normalize,
             hotkey: None,
             mode: ImportMode::ReferenceInPlace, // Already written inside managed clips_dir!
             ..ImportOptions::default()
@@ -1264,13 +1260,17 @@ impl DidacPanelApp {
                         ui.label("Clip Name:");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.replay_clip_name)
-                                .desired_width(200.0),
+                                .desired_width(180.0),
                         );
                         ui.label("Category:");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.replay_clip_category)
-                                .desired_width(120.0),
+                                .desired_width(110.0),
                         );
+                        ui.checkbox(&mut self.replay_normalize, "Normalize to -16 LUFS")
+                            .on_hover_text(
+                                "Applied consistently to both Preview Trim and saved Soundboard clip",
+                            );
 
                         let save_btn = egui::Button::new(
                             RichText::new("Save to Soundboard")
@@ -1297,7 +1297,14 @@ impl DidacPanelApp {
                 if let Some(res) = trim_res {
                     match res {
                         Ok(trimmed) => {
-                            self.audio.preview_samples(trimmed.samples().to_vec());
+                            let norm_gain = if self.replay_normalize {
+                                analyze_loudness(trimmed.samples(), INTERNAL_SAMPLE_RATE)
+                                    .normalization_gain
+                            } else {
+                                1.0
+                            };
+                            self.audio
+                                .preview_samples_with_gain(trimmed.samples().to_vec(), norm_gain);
                         }
                         Err(err) => {
                             self.set_toast(format!("Invalid trim range: {err}"), true);
@@ -1354,6 +1361,37 @@ impl DidacPanelApp {
                         ui.add_space(4.0);
                         ui.label(
                             "To route your clean AEC3 microphone + Soundboard into Discord: (1) Install VB-Cable and restart audio/PC; (2) Click 'Refresh Devices' below and select 'CABLE Input (VB-Audio Virtual Cable)' as Virtual Mic Output; (3) In Discord Voice & Video, set Input Device = 'CABLE Output (VB-Audio Virtual Cable)', Output Device = your speakers/headphones, and disable Discord Echo Cancellation, Krisp / Noise Suppression, and Automatic Gain Control.",
+                        );
+                    });
+                ui.add_space(10.0);
+            }
+
+            // 1b. Warning if Windows currently has VB-Cable set as the OS Default Mic or Speakers
+            let (def_cap_vb, def_ren_vb) = self.audio.is_windows_default_vb_cable();
+            if def_cap_vb || def_ren_vb {
+                let affected = match (def_cap_vb, def_ren_vb) {
+                    (true, true) => "Default Playback and Default Recording devices",
+                    (true, false) => "Default Recording device (microphone)",
+                    (false, true) => "Default Playback device (speakers)",
+                    (false, false) => "",
+                };
+                Frame::new()
+                    .fill(Color32::from_rgb(56, 36, 16))
+                    .stroke(Stroke::new(1.5, COLOR_AMBER))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Windows {affected} currently set to VB-Cable"
+                            ))
+                            .strong()
+                            .size(13.5)
+                            .color(COLOR_AMBER),
+                        );
+                        ui.add_space(3.0);
+                        ui.label(
+                            "DidacPanel automatically avoids VB-Cable for your Physical Mic, Reference Speakers, and Local Monitor, but Windows desktop audio may be muted or routed into VB-Cable. Open Windows Sound Settings (Win+R → mmsys.cpl) and set your normal speakers/headphones and physical microphone back as the Default Device.",
                         );
                     });
                 ui.add_space(10.0);
@@ -1823,17 +1861,42 @@ impl DidacPanelApp {
                             .clicked()
                         {
                             let raw = self.audio.ab_test().raw_samples().to_vec();
-                            self.audio.preview_samples(raw);
+                            let gain = if self.ab_normalize_playback {
+                                analyze_loudness(&raw, INTERNAL_SAMPLE_RATE).normalization_gain
+                            } else {
+                                1.0
+                            };
+                            self.audio.preview_samples_with_gain(raw, gain);
                         }
                         if ui
                             .add_enabled(has_take, egui::Button::new("▶ Play Clean"))
-                            .on_hover_text("Play AEC3 + RNNoise processed mic audio locally")
+                            .on_hover_text(
+                                "Play AEC3 + RNNoise processed mic audio locally (using the exact same gain as Raw)",
+                            )
                             .clicked()
                         {
+                            let gain = if self.ab_normalize_playback {
+                                analyze_loudness(
+                                    self.audio.ab_test().raw_samples(),
+                                    INTERNAL_SAMPLE_RATE,
+                                )
+                                .normalization_gain
+                            } else {
+                                1.0
+                            };
                             let clean = self.audio.ab_test().clean_samples().to_vec();
-                            self.audio.preview_samples(clean);
+                            self.audio.preview_samples_with_gain(clean, gain);
                         }
                     });
+
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.ab_normalize_playback,
+                        "Match Soundboard volume (-16 LUFS)",
+                    )
+                    .on_hover_text(
+                        "Computes one shared loudness gain from Raw and applies it identically to both Raw and Clean for a fair A/B comparison at Soundboard level",
+                    );
                 });
 
             ui.add_space(10.0);

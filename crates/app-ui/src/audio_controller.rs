@@ -337,6 +337,20 @@ impl AudioController {
         }
     }
 
+    /// Returns `(default_capture_is_vb_cable, default_render_is_vb_cable)` so the UI can warn
+    /// the user if installing VB-Cable took over the Windows default mic or speakers.
+    pub fn is_windows_default_vb_cable(&self) -> (bool, bool) {
+        let cap_is_vb = self
+            .inventory
+            .default_capture()
+            .is_some_and(|d| d.is_virtual_cable);
+        let ren_is_vb = self
+            .inventory
+            .default_render()
+            .is_some_and(|d| d.is_virtual_cable);
+        (cap_is_vb, ren_is_vb)
+    }
+
     /// Re-enumerates OS audio devices without disturbing active streams unless the user applies changes.
     pub fn refresh_devices(&mut self) -> Result<&DeviceInventory, PlatformError> {
         let Some(ref backend) = self.backend else {
@@ -371,10 +385,10 @@ impl AudioController {
         let mut errors: Vec<String> = Vec::new();
         let mut new_io = RtIoBundle::default();
 
-        // 1. Physical microphone capture stream
+        // 1. Physical microphone capture stream (never auto-route System Default to VB-Cable)
         let (mic_prod, mic_cons) = RingBuffer::<f32>::new(STREAM_RING_CAPACITY);
         let mic_cfg = StreamConfig {
-            device_id: resolve_device_id(
+            device_id: resolve_physical_device_id(
                 selection.mic_device_id.as_deref(),
                 &self.inventory.capture_devices,
             ),
@@ -416,10 +430,10 @@ impl AudioController {
             }
         }
 
-        // 2. Speaker loopback reference stream (for WebRTC AEC3 & Instant Replay)
+        // 2. Speaker loopback reference stream (for WebRTC AEC3 & Instant Replay; never auto-route to VB-Cable)
         let (ref_prod, ref_cons) = RingBuffer::<f32>::new(STREAM_RING_CAPACITY);
         let loopback_cfg = StreamConfig {
-            device_id: resolve_device_id(
+            device_id: resolve_physical_device_id(
                 selection.loopback_device_id.as_deref(),
                 &self.inventory.render_devices,
             ),
@@ -519,7 +533,7 @@ impl AudioController {
         }
 
         // 4. Optional local monitor render output (for clip preview, replay trim, A/B test, sidetone)
-        let monitor_target = resolve_device_id(
+        let monitor_target = resolve_physical_device_id(
             selection.monitor_device_id.as_deref(),
             &self.inventory.render_devices,
         );
@@ -606,7 +620,14 @@ impl AudioController {
         };
 
         let numeric_id = self.next_clip_num_id.fetch_add(1, Ordering::Relaxed);
-        let effective_monitor = send_to_monitor && self.selection.monitor_enabled;
+        let is_local_preview = !send_to_mic && send_to_monitor;
+        let effective_monitor = if is_local_preview {
+            self.preview_grace_until = Some(Instant::now() + Duration::from_millis(150));
+            self.monitor_enabled.store(true, Ordering::Relaxed);
+            true
+        } else {
+            send_to_monitor && self.selection.monitor_enabled
+        };
         if let Err(err) = self.ui_handles.mixer.play(
             numeric_id,
             cached_arc,
@@ -618,16 +639,29 @@ impl AudioController {
         }
     }
 
-    /// Plays arbitrary 48 kHz mono samples ONLY to the local monitor output (never to Discord/mic).
+    /// Plays arbitrary 48 kHz mono samples ONLY to the local monitor output (never to Discord/mic)
+    /// with unity gain (`1.0`).
+    #[allow(dead_code)]
+    pub fn preview_samples(&mut self, samples: Vec<f32>) {
+        self.preview_samples_with_gain(samples, 1.0);
+    }
+
+    /// Plays arbitrary 48 kHz mono samples ONLY to the local monitor output (never to Discord/mic)
+    /// with an explicit loudness normalization multiplier (`norm_gain`, safely clamped to `0.0..=16.0`).
     ///
     /// Used for soundboard clip preview, Instant Replay trim audition, and 5s A/B Raw vs Clean.
-    pub fn preview_samples(&mut self, samples: Vec<f32>) {
+    pub fn preview_samples_with_gain(&mut self, samples: Vec<f32>, norm_gain: f32) {
         if samples.is_empty() {
             return;
         }
+        let safe_gain = if norm_gain.is_finite() {
+            norm_gain.clamp(0.0, 16.0)
+        } else {
+            1.0
+        };
         // Stop any previous preview voice so rapid A/B comparisons switch instantaneously.
         let _ = self.ui_handles.mixer.stop_clip(PREVIEW_CLIP_ID);
-        let clip = Arc::new(ClipSamples::new(samples, 1.0));
+        let clip = Arc::new(ClipSamples::new(samples, safe_gain));
         // Ensure monitor output is audible for previews even if sidetone is off, and keep a
         // short grace window so poll_and_maintain() doesn't reset monitor_enabled before the RT
         // worker pops MixerCommand::Play and increments active_voice_count().
@@ -873,6 +907,30 @@ fn resolve_device_id(
     if let Some(by_name) = devices.iter().find(|d| d.name.eq_ignore_ascii_case(pref)) {
         return Some(by_name.id.clone());
     }
+    None
+}
+
+/// Resolves a physical audio endpoint (Physical Mic, Speaker Loopback Reference, or Local Monitor)
+/// so that `"System Default"` (`preferred == None`) NEVER accidentally routes to a VB-Cable
+/// virtual endpoint when Windows sets VB-Cable as the default device after installation.
+///
+/// Explicit user choices (`preferred == Some(...)`) are always respected via [`resolve_device_id`].
+fn resolve_physical_device_id(
+    preferred: Option<&str>,
+    devices: &[platform::AudioDeviceInfo],
+) -> Option<String> {
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_device_id(Some(pref), devices);
+    }
+
+    if let Some(def) = devices.iter().find(|d| d.is_default && !d.is_virtual_cable) {
+        return Some(def.id.clone());
+    }
+
+    if let Some(first_physical) = devices.iter().find(|d| !d.is_virtual_cable) {
+        return Some(first_physical.id.clone());
+    }
+
     None
 }
 
