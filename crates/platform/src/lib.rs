@@ -860,6 +860,21 @@ pub fn create_hotkey_backend() -> Result<Box<dyn HotkeyBackend>, PlatformError> 
     }
 }
 
+/// Attaches to the parent process console when running a GUI-subsystem executable from a
+/// terminal (such as PowerShell or `cmd.exe`), without clobbering redirected/piped stdout.
+///
+/// On non-Windows platforms this is a no-op.
+pub fn attach_parent_console_if_available() {
+    #[cfg(target_os = "windows")]
+    {
+        windows::attach_parent_console_if_available();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::attach_parent_console_if_available();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,5 +1060,6 @@ mod tests {
         ));
         hotkeys.clear();
         assert!(hotkeys.poll_events().is_empty());
+        linux_stub_verify::attach_parent_console_if_available();
     }
 }

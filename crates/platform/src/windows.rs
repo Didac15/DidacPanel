@@ -1780,6 +1780,39 @@ fn drain_global_hotkey_events(
     }
 }
 
+/// Attaches to the parent process's console if stdout is not already backed by a valid handle
+/// (such as a pipe or redirected file).
+///
+/// Intended for `windows_subsystem = "windows"` binaries invoked with CLI flags from PowerShell
+/// or `cmd.exe`. Silently ignores errors (for example, when launched from Windows Explorer with
+/// no parent console).
+pub fn attach_parent_console_if_available() {
+    const STD_OUTPUT_HANDLE: u32 = (-11_i32) as u32;
+    const FILE_TYPE_UNKNOWN: u32 = 0;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = (-1_isize) as *mut core::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
+        fn GetFileType(h_file: *mut core::ffi::c_void) -> u32;
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+
+    // SAFETY: Standard Win32 kernel32 calls taking primitive integer/handle arguments.
+    // Checking GetFileType ensures piped/redirected stdout (FILE_TYPE_PIPE / FILE_TYPE_DISK /
+    // FILE_TYPE_CHAR) is preserved and never clobbered by AttachConsole.
+    unsafe {
+        let stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        let needs_attach = stdout_handle.is_null()
+            || stdout_handle == INVALID_HANDLE_VALUE
+            || GetFileType(stdout_handle) == FILE_TYPE_UNKNOWN;
+        if needs_attach {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

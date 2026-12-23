@@ -1,4 +1,8 @@
 //! Desktop UI and CLI entry point for DidacPanel (`app-ui`).
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
 mod app;
 mod audio_controller;
@@ -16,6 +20,10 @@ use crate::cli::{CliArgs, run_list_devices, run_self_test};
 use crate::tray::generate_app_icon_rgba;
 
 fn main() -> ExitCode {
+    if std::env::args_os().len() > 1 {
+        platform::attach_parent_console_if_available();
+    }
+
     let args = CliArgs::parse();
 
     let env_filter =

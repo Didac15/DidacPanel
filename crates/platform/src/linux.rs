@@ -143,3 +143,6 @@ impl HotkeyBackend for LinuxHotkeyBackend {
         parse_hotkey_binding(binding)
     }
 }
+
+/// No-op on Linux: terminals attach standard streams directly without a Windows GUI subsystem.
+pub fn attach_parent_console_if_available() {}
